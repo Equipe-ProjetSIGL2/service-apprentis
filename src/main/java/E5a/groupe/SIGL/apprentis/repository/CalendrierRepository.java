@@ -29,4 +29,6 @@ public interface CalendrierRepository extends JpaRepository<EvenementCalendrier,
 
     Optional<EvenementCalendrier> findByIdEvenementAndApprenti_IdApprentiAndType(
             UUID idEvenement, UUID idApprenti, TypeEvenement type);
+
+    List<EvenementCalendrier> findByApprenti_IdApprentiOrderByDateDebutAscIdEvenementAsc(UUID idApprenti);
 }
