@@ -12,6 +12,10 @@ import E5a.groupe.SIGL.apprentis.service.CalendrierService.ExamenIntrouvableExce
 import E5a.groupe.SIGL.apprentis.service.CalendrierService.ModeImport;
 import E5a.groupe.SIGL.apprentis.service.CalendrierService.PeriodeAlternanceEnConflitException;
 import E5a.groupe.SIGL.apprentis.service.CalendrierService.ResultatImport;
+import E5a.groupe.SIGL.apprentis.service.EmploiDuTempsService;
+import E5a.groupe.SIGL.apprentis.service.EmploiDuTempsService.EmploiDuTemps;
+import E5a.groupe.SIGL.apprentis.service.EmploiDuTempsService.EntreeEmploiDuTemps;
+import E5a.groupe.SIGL.apprentis.service.EmploiDuTempsService.SourceEmploiDuTempsIndisponibleException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -20,6 +24,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -31,6 +37,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -41,33 +48,48 @@ import java.util.Locale;
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/api/apprentis/{id}")
+@RequestMapping("/api/apprentis")
 public class CalendrierController {
 
     private final CalendrierService calendrierService;
     private final CalendrierCsvService calendrierCsvService;
     private final CalendrierIcalService calendrierIcalService;
+    private final EmploiDuTempsService emploiDuTempsService;
 
     public CalendrierController(
             CalendrierService calendrierService,
             CalendrierCsvService calendrierCsvService,
-            CalendrierIcalService calendrierIcalService) {
+            CalendrierIcalService calendrierIcalService,
+            EmploiDuTempsService emploiDuTempsService) {
         this.calendrierService = calendrierService;
         this.calendrierCsvService = calendrierCsvService;
         this.calendrierIcalService = calendrierIcalService;
+        this.emploiDuTempsService = emploiDuTempsService;
     }
 
-    @GetMapping("/calendrier")
+    @GetMapping("/{id}/calendrier")
     public List<EvenementCalendrierResponse> listerEvenements(
             @PathVariable("id") UUID idApprenti,
             @RequestParam("debut") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate debut,
             @RequestParam("fin") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fin) {
-        return calendrierService.listerEvenements(idApprenti, debut, fin).stream()
-                .map(CalendrierController::versReponse)
-                .toList();
+        return lireCalendrier(idApprenti, debut, fin);
     }
 
-    @PostMapping(path = "/calendrier/import/apercu", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @GetMapping("/me/emploi-du-temps")
+    public ResponseEntity<List<EntreeEmploiDuTemps>> monEmploiDuTemps(
+            @AuthenticationPrincipal Jwt jeton,
+            @RequestParam("debut") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate debut,
+            @RequestParam("fin") @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fin) {
+        EmploiDuTemps emploiDuTemps = emploiDuTempsService.consulter(
+                idApprentiConnecte(jeton), debut, fin, jeton.getTokenValue());
+        ResponseEntity.BodyBuilder reponse = ResponseEntity.ok();
+        if (!emploiDuTemps.sourcesNonConfigurees().isEmpty()) {
+            reponse.header("X-Emploi-Du-Temps-Incomplet", String.join(",", emploiDuTemps.sourcesNonConfigurees()));
+        }
+        return reponse.body(emploiDuTemps.entrees());
+    }
+
+    @PostMapping(path = "/{id}/calendrier/import/apercu", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<AnalyseCalendrier> previsualiserImport(
             @PathVariable("id") UUID idApprenti,
             @RequestParam("fichier") MultipartFile fichier,
@@ -80,7 +102,7 @@ public class CalendrierController {
         return ResponseEntity.ok(apercu);
     }
 
-    @PostMapping(path = "/calendrier/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @PostMapping(path = "/{id}/calendrier/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<ResultatImport> importerCalendrier(
             @PathVariable("id") UUID idApprenti,
             @RequestParam("fichier") MultipartFile fichier,
@@ -113,7 +135,7 @@ public class CalendrierController {
         }
     }
 
-    @PostMapping("/calendrier/periodes")
+    @PostMapping("/{id}/calendrier/periodes")
     @ResponseStatus(HttpStatus.CREATED)
     public EvenementCalendrierResponse creerPeriodeAlternance(
             @PathVariable("id") UUID idApprenti,
@@ -123,7 +145,7 @@ public class CalendrierController {
         return versReponse(periode);
     }
 
-    @PostMapping("/examens")
+    @PostMapping("/{id}/examens")
     @ResponseStatus(HttpStatus.CREATED)
     public EvenementCalendrierResponse creerExamen(
             @PathVariable("id") UUID idApprenti,
@@ -133,7 +155,7 @@ public class CalendrierController {
         return versReponse(examen);
     }
 
-    @PutMapping("/examens/{idExamen}")
+    @PutMapping("/{id}/examens/{idExamen}")
     public EvenementCalendrierResponse modifierExamen(
             @PathVariable("id") UUID idApprenti,
             @PathVariable("idExamen") UUID idExamen,
@@ -156,6 +178,30 @@ public class CalendrierController {
     @ExceptionHandler({ExamenEnConflitException.class, PeriodeAlternanceEnConflitException.class})
     public ProblemDetail gererConflitCalendrier(RuntimeException exception) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, exception.getMessage());
+    }
+
+    @ExceptionHandler(SourceEmploiDuTempsIndisponibleException.class)
+    public ProblemDetail gererEmploiDuTempsIndisponible(SourceEmploiDuTempsIndisponibleException exception) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, exception.getMessage());
+    }
+
+    private List<EvenementCalendrierResponse> lireCalendrier(UUID idApprenti, LocalDate debut, LocalDate fin) {
+        return calendrierService.listerEvenements(idApprenti, debut, fin).stream()
+                .map(CalendrierController::versReponse)
+                .toList();
+    }
+
+    private static UUID idApprentiConnecte(Jwt jeton) {
+        if (jeton == null || jeton.getSubject() == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "L'identité de l'apprenti est requise");
+        }
+
+        try {
+            return UUID.fromString(jeton.getSubject());
+        } catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(
+                    HttpStatus.UNAUTHORIZED, "L'identité de l'apprenti doit être un UUID", exception);
+        }
     }
 
     private static EvenementCalendrierResponse versReponse(EvenementCalendrier evenement) {
